@@ -1,0 +1,20 @@
+# What deploy.sh writes: the test's inputs, the keys, the kubeconfig.
+/out/
+# The OpenTofu state and the run's variables. The state holds the keys too.
+/state/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+.terraform/
+crash.log
+crash.*.log
+# Keys and credentials, wherever they land.
+*.pem
+*.key
+*-key.json
+*kubeconfig*
+*.env
+application_default_credentials.json
+.DS_Store
