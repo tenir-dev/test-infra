@@ -22,7 +22,13 @@ need() {
   for tool in "$@"; do
     command -v "${tool}" >/dev/null || die "${tool} is needed, and it is not on the PATH: see README.md"
   done
-  plugin=$(command -v gke-gcloud-auth-plugin) || die "gke-gcloud-auth-plugin is needed: see README.md"
+  # Homebrew's gcloud keeps its plugin beside itself, off the PATH.
+  plugin=$(command -v gke-gcloud-auth-plugin) || {
+    tool=$(command -v gcloud) || die "gke-gcloud-auth-plugin is needed: see README.md"
+    tool=$(readlink "${tool}" || echo "${tool}")
+    plugin=$(dirname "${tool}")/gke-gcloud-auth-plugin
+  }
+  [[ ${plugin} == /* && -x ${plugin} ]] || die "gke-gcloud-auth-plugin is needed: see README.md"
   adc=${GOOGLE_APPLICATION_CREDENTIALS:-${CLOUDSDK_CONFIG:-${HOME}/.config/gcloud}/application_default_credentials.json}
   [[ -r ${adc} ]] || die "no ${adc}: run gcloud auth application-default login yourself"
   export GOOGLE_APPLICATION_CREDENTIALS=${adc}
