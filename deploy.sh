@@ -53,10 +53,15 @@ mv "${vars}.new" "${vars}"
 tofu init -input=false
 tofu plan -input=false -var-file="${vars}" -out="${state}/deploy.tfplan"
 confirm "Run ${run}: make this in the project ${project}? It costs money until ./destroy.sh."
-if ! tofu apply -input=false "${state}/deploy.tfplan"; then
+if ! tofu apply -input=false "${state}/deploy.tfplan" 2>&1 | tee "${state}/apply.log"; then
   rm -f "${state}/deploy.tfplan"
-  die "the apply failed part way: run deploy.sh again, or destroy.sh to remove what was made"
+  if grep -q disableServiceAccountKeyCreation "${state}/apply.log"; then
+    echo "Your organization blocks service account keys: see Troubleshooting in README.md." >&2
+  fi
+  rm -f "${state}/apply.log"
+  die "the apply failed part way, and what it made costs money: run deploy.sh again, or destroy.sh to remove it"
 fi
+rm -f "${state}/apply.log"
 rm -f "${state}/deploy.tfplan"
 
 # The files.
@@ -160,8 +165,16 @@ k delete pod "${probe}" --wait=false >/dev/null
 
 echo
 echo "The inputs: ${out}/test-inputs.env"
-echo "In a checkout of tenir-dev/tenir, with TENIR_ONBOARD_SEED set, the test is:"
-printf 'suite/onboard.sh --reset <owner>/<name> --kubeconfig %q --context %q --registry %q --registry-auth %q --registry-read-auth %q --snapshot-endpoint %q --snapshot-bucket %q --snapshot-region %q --snapshot-keys %q\n' \
-  "${kubeconfig}" "${context}" "${registry}" "${out}/registry-push.json" "${out}/registry-read.json" \
-  https://storage.googleapis.com "${snapshot_bucket}" "${snapshot_region}" "${out}/snapshot-keys.env"
+# The flags of both commands, each value quoted for the shell.
+flags=$(printf ' %s %q' \
+  --kubeconfig "${kubeconfig}" --context "${context}" \
+  --registry "${registry}" --registry-auth "${out}/registry-push.json" --registry-read-auth "${out}/registry-read.json" \
+  --snapshot-endpoint https://storage.googleapis.com --snapshot-bucket "${snapshot_bucket}" \
+  --snapshot-region "${snapshot_region}" --snapshot-keys "${out}/snapshot-keys.env" \
+  --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml \
+  --image-credential-provider-bin-dir /home/kubernetes/bin)
+echo "Tenir's quickstart, onboarding on this cluster:"
+echo "tenir onboard${flags}"
+echo "The maintainers' test, in a checkout of tenir-dev/tenir, with TENIR_ONBOARD_SEED set:"
+echo "suite/onboard.sh --reset <owner>/<name>${flags}"
 echo "When it is done: ${root}/destroy.sh"
