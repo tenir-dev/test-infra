@@ -125,8 +125,8 @@ snapshot_region=$(jq -er .region <<<"${bucket}")
 } >"${out}/test-inputs.env"
 chmod 600 "${out}"/*
 
-# The default StorageClass labels its disks with the run, so that destroy.sh
-# finds the ones that the test's volumes leave behind.
+# The StorageClasses label their disks with the run, so that destroy.sh finds
+# the ones that the test's volumes leave behind.
 k() { kubectl --kubeconfig "${kubeconfig}" --context "${context}" "$@"; }
 k apply -f - <<YAML
 apiVersion: storage.k8s.io/v1
@@ -138,6 +138,20 @@ metadata:
 provisioner: pd.csi.storage.gke.io
 parameters:
   type: pd-balanced
+  labels: purpose=tenir-test,ephemeral=true,tenir-run=${run}
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+---
+# The same on Standard persistent disks, which a region's SSD quota does not
+# count, for Agent Substrate's database: tenir onboard --database-storage-class.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: tenir-test-standard
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: pd-standard
   labels: purpose=tenir-test,ephemeral=true,tenir-run=${run}
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
@@ -211,6 +225,8 @@ q() { printf ' %q' "$@"; }
 cluster=(--kubeconfig "${kubeconfig}" --context "${context}")
 nodes_sign_in=(--image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml
   --image-credential-provider-bin-dir /home/kubernetes/bin)
+# Agent Substrate's database on disks that the region's SSD quota leaves out.
+database=(--database-storage-class tenir-test-standard)
 # Tenir 0.8.1 and earlier read the credential files themselves.
 old_flags=$(q "${cluster[@]}" \
   --registry "${registry}" --registry-auth "${out}/registry-push.json" --registry-read-auth "${out}/registry-read.json" \
@@ -219,7 +235,7 @@ old_flags=$(q "${cluster[@]}" \
   "${nodes_sign_in[@]}")
 echo
 echo "Tenir 0.8.1 and earlier, onboarding on this cluster:"
-echo "tenir onboard${old_flags}"
+echo "tenir onboard${old_flags}$(q "${database[@]}")"
 # Tenir 0.8.2 and later read no credential file: the Secrets are made first,
 # by name, and the images copied into the registry, which is the mirror.
 echo
@@ -235,7 +251,7 @@ echo "tenir copy-images$(q --to "${registry}" --registry-config "${out}/registry
 echo "tenir onboard$(q "${cluster[@]}" --registry "${registry}" --mirror "${registry}" --read-secret tenir-registry-read \
   --snapshot-setting "storage.snapshotLocation=s3://${snapshot_bucket}/" --snapshot-setting "storage.bucketName=${snapshot_bucket}" \
   --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://storage.googleapis.com \
-  --snapshot-plugin-env "AWS_REGION=${snapshot_region}" --snapshot-secret snapshot-keys "${nodes_sign_in[@]}")"
+  --snapshot-plugin-env "AWS_REGION=${snapshot_region}" --snapshot-secret snapshot-keys "${nodes_sign_in[@]}" "${database[@]}")"
 echo
 echo "The maintainers' test, in a checkout of tenir-dev/tenir, with TENIR_ONBOARD_SEED set; its flags are the same for every release:"
 echo "suite/onboard.sh --reset <owner>/<name>${old_flags}"

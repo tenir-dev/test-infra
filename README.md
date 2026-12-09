@@ -57,6 +57,16 @@ Two nodes test what one node hides: the platform's pods spread across nodes, and
 
 To see where the pods landed: `kubectl get pods -A -o wide`. The NODE column names each pod's node.
 
+### Disk quota
+
+Agent Substrate's database claims 500 GiB by default. The nodes' disks and the default StorageClass, `tenir-test`, are `pd-balanced`, which count against the region's SSD quota: 250 GB in a new project, and two nodes' disks take 200 GB of it. `deploy.sh` also makes `tenir-test-standard`, of `pd-standard` disks, which that quota does not count. Give it to Tenir for the database:
+
+```bash
+tenir onboard ... --database-storage-class tenir-test-standard
+```
+
+Both classes label their disks with the run, so `destroy.sh` finds them. A new project also allows 8 `E2` CPUs in each region, which one cluster of two `e2-standard-4` takes: two such clusters at once need two regions, or a higher quota.
+
 ## Use it with Tenir
 
 `deploy.sh` ends by printing the commands, ready to copy, in two forms, since Tenir 0.8.2 changed how onboarding takes the registry and the bucket:
@@ -99,13 +109,14 @@ It asks first; a test session that is done runs `./destroy.sh --yes`. It removes
 
 ## Cost
 
-About **$0.39 an hour** with one node, or $0.29 if Google's [monthly credit](https://cloud.google.com/kubernetes-engine/pricing) for one zonal cluster is free to use. With [two nodes](#two-nodes), about **$0.41 an hour**, or $0.31 with the credit. Checked on 2026-12-02, and for two nodes on 2026-12-09:
+About **$0.42 an hour** with one node, or $0.32 if Google's [monthly credit](https://cloud.google.com/kubernetes-engine/pricing) for one zonal cluster is free to use. With [two nodes](#two-nodes), about **$0.44 an hour**, or $0.34 with the credit. Checked on 2026-12-02, and for two nodes on 2026-12-09:
 
 | What | One node, $ per hour | Two nodes, $ per hour | Source |
 | --- | --- | --- | --- |
 | Cluster fee | 0.10 | 0.10 | [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) |
 | The nodes, on demand | 0.268, one `e2-standard-8` | 0.268, two `e2-standard-4` at 0.134 | A price list by a third party, for [`e2-standard-8`](https://gcloud-compute.com/e2-standard-8.html) and [`e2-standard-4`](https://gcloud-compute.com/e2-standard-4.html): Google's own page could not be read by a script |
 | A 100 GB disk for each node, and the test's volumes, about 20 GB | 0.016 | 0.030 | Assumed: $0.10 a GB each month |
+| Agent Substrate's database, 500 GiB of `pd-standard` | 0.027 | 0.027 | Assumed: $0.04 a GB each month |
 | A public address for each node | 0.005 | 0.010 | Assumed |
 | Registry, bucket and traffic | under 0.01 | under 0.01 | Assumed: 5 GB of images, kept for hours |
 
