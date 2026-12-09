@@ -4,7 +4,7 @@ One command makes what you need on GCP to try [Tenir](https://github.com/tenir-d
 
 | What | Details |
 | --- | --- |
-| A GKE cluster | Standard, in one zone, with one `e2-standard-8` node by default |
+| A GKE cluster | Standard, in one zone, with one `e2-standard-8` node by default, or [two `e2-standard-4` nodes](#two-nodes) |
 | An Artifact Registry repository | For Docker images, with one key that pushes and one that only reads |
 | A Cloud Storage bucket | For sandbox snapshots, with a pair of S3-compatible keys |
 | A network and service accounts | For this run only |
@@ -37,29 +37,53 @@ You need:
 ./deploy.sh --project <project-id> --region <region> --zone <zone>
 ```
 
-It shows the plan and asks before it makes anything; `--yes` skips the question. `PROJECT`, `REGION` and `ZONE` in the environment work too. `--spot` uses cheaper nodes that Google may stop at any time.
+It shows the plan and asks before it makes anything; `--yes` skips the question. `PROJECT`, `REGION` and `ZONE` in the environment work too. `--spot` uses cheaper nodes that Google may stop at any time. `--nodes <n>` and `--machine-type <type>` set how many nodes and of what size: one `e2-standard-8` by default.
 
-To change another default, such as the node's size, edit `variables.tf`. GKE retires old versions: if it refuses `kubernetes_version`, put a newer 1.37 version there.
+The nodes keep the number, type and kind of the first deploy: GKE would make the cluster anew to change them, so a run again with other ones is refused, and a run again with none of these flags keeps them. To change another default, edit `variables.tf`. GKE retires old versions: if it refuses `kubernetes_version`, put a newer 1.37 version there.
 
-At the end it checks the room left on the node, the kernel and the node's paths, and prints what it found. Read the warnings, if any.
+At the end it prints the room left on each node and in total, and, on each node, its kernel and the paths the test relies on. Read the warnings, if any.
+
+### Two nodes
+
+```bash
+./deploy.sh --project <project-id> --region <region> --zone <zone> --nodes 2 --machine-type e2-standard-4
+```
+
+Two nodes test what one node hides: the platform's pods spread across nodes, and Agent Substrate's node agent, `atelet`, and the nodes' image sign-in on each of them. `e2-standard-4` is chosen so that the platform fits on the two nodes together and on neither alone:
+
+- Each node has 4 CPUs, of which GKE keeps 80m, and 16 GB, of which it keeps about 2.6 GiB, before its own pods ask for some of the rest. Two have about 6 CPUs free, as Tenir's quickstart asks, and Tenir's preflight check `platform/room` passes: `tenir onboard`'s charter asks for 4950m and about 5.7 GiB.
+- One node has about 3 CPUs free, less than the platform's 4950m, so its pods must spread. Agent Substrate's database, the largest pod, asks 2010m and 1056 MiB, and fits on either node. Tenir's preflight adds the nodes together and does not check that; `deploy.sh` warns when no node has room for the database.
+- Two `e2-standard-4` cost what one `e2-standard-8` costs: see [Cost](#cost).
+
+To see where the pods landed: `kubectl get pods -A -o wide`. The NODE column names each pod's node.
 
 ## Use it with Tenir
 
-`deploy.sh` ends by printing two lines, ready to copy: the `tenir onboard` command of Tenir's quickstart, and the maintainers' `suite/onboard.sh` test, which needs `<owner>/<name>`, the record repository, filled in. The same values are in `out/test-inputs.env`, as `name=value` lines a shell can `source`:
+`deploy.sh` ends by printing the commands, ready to copy, in two forms, since Tenir 0.8.2 changed how onboarding takes the registry and the bucket:
 
-| Name | Goes to | What it is |
-| --- | --- | --- |
-| `kubeconfig` | `--kubeconfig` | The cluster's kubeconfig file |
-| `context` | `--context` | Its context |
-| `registry` | `--registry` | `<region>-docker.pkg.dev/<project>/<repository>` |
-| `registry_auth_file` | `--registry-auth` | A Docker configuration that pushes |
-| `registry_read_auth_file` | `--registry-read-auth` | A Docker configuration that only reads |
-| `snapshot_endpoint` | `--snapshot-endpoint` | `https://storage.googleapis.com` |
-| `snapshot_bucket` | `--snapshot-bucket` | The bucket |
-| `snapshot_region` | `--snapshot-region` | Its region. Cloud Storage [accepts any value](https://docs.cloud.google.com/storage/docs/authentication/signatures) here and recommends this one. |
-| `snapshot_keys_file` | `--snapshot-keys` | `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=` |
-| `image_credential_provider_config` | `--image-credential-provider-config` | Where a GKE node keeps its image sign-in settings |
-| `image_credential_provider_bin_dir` | `--image-credential-provider-bin-dir` | Where the node keeps the program that signs in |
+- **Tenir 0.8.1 and earlier:** one `tenir onboard` command, which reads the credential files itself.
+- **Tenir 0.8.2 and later:** Tenir reads no credential file. First the `kubectl` commands that make the Secrets from the files: `tenir-registry-push` and `tenir-registry-read` in `tenir-system`, and `snapshot-keys` in `ate-system`. Then `tenir copy-images`, which copies the release's images into the registry with the push file. Then `tenir onboard`, which names the registry as where it pushes and as the mirror the cluster pulls from, the Secrets by their names, and Agent Substrate's settings for the bucket.
+
+It also prints the maintainers' `suite/onboard.sh` test, which needs `<owner>/<name>`, the record repository, filled in. The suite takes the files in every release, and in 0.8.2 makes the Secrets itself. The same values are in `out/test-inputs.env`, as `name=value` lines a shell can `source`:
+
+| Name | In 0.8.1 | In 0.8.2 | What it is |
+| --- | --- | --- | --- |
+| `kubeconfig` | `--kubeconfig` | `--kubeconfig` | The cluster's kubeconfig file |
+| `context` | `--context` | `--context` | Its context |
+| `registry` | `--registry` | `--registry`, `--mirror`, `tenir copy-images --to` | `<region>-docker.pkg.dev/<project>/<repository>` |
+| `registry_auth_file` | `--registry-auth` | The Secret `push_secret`; `tenir copy-images --registry-config` | A Docker configuration that pushes |
+| `registry_read_auth_file` | `--registry-read-auth` | The Secret `read_secret` | A Docker configuration that only reads |
+| `snapshot_endpoint` | `--snapshot-endpoint` | `--snapshot-plugin-env AWS_ENDPOINT_URL=` | `https://storage.googleapis.com` |
+| `snapshot_bucket` | `--snapshot-bucket` | `--snapshot-setting storage.snapshotLocation=s3://<bucket>/` and `storage.bucketName=` | The bucket |
+| `snapshot_region` | `--snapshot-region` | `--snapshot-plugin-env AWS_REGION=` | Its region. Cloud Storage [accepts any value](https://docs.cloud.google.com/storage/docs/authentication/signatures) here and recommends this one. |
+| `snapshot_keys_file` | `--snapshot-keys` | The Secret `snapshot_secret` | `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=` |
+| `image_credential_provider_config` | `--image-credential-provider-config` | the same | Where a GKE node keeps its image sign-in settings |
+| `image_credential_provider_bin_dir` | `--image-credential-provider-bin-dir` | the same | Where the node keeps the program that signs in |
+| `push_secret` | | `--push-secret`, its default | `tenir-registry-push`, in `tenir-system` |
+| `read_secret` | | `--read-secret` | `tenir-registry-read`, in `tenir-system` |
+| `snapshot_secret` | | `--snapshot-secret` | `snapshot-keys`, in `ate-system` |
+
+Snapshots through Cloud Storage's S3 interface fail today with `403 SignatureDoesNotMatch`, in Agent Substrate's object-store plugin: see [tenir#184](https://github.com/tenir-dev/tenir/issues/184).
 
 The test may run with a different `PATH`, so the kubeconfig names the plugin and the sign-in file by their full paths. Deploy on the machine that runs the test.
 
@@ -75,25 +99,25 @@ It asks first; a test session that is done runs `./destroy.sh --yes`. It removes
 
 ## Cost
 
-About **$0.39 an hour**, or $0.29 if Google's [monthly credit](https://cloud.google.com/kubernetes-engine/pricing) for one zonal cluster is free to use. Checked on 2026-12-02:
+About **$0.39 an hour** with one node, or $0.29 if Google's [monthly credit](https://cloud.google.com/kubernetes-engine/pricing) for one zonal cluster is free to use. With [two nodes](#two-nodes), about **$0.41 an hour**, or $0.31 with the credit. Checked on 2026-12-02, and for two nodes on 2026-12-09:
 
-| What | $ per hour | Source |
-| --- | --- | --- |
-| Cluster fee | 0.10 | [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) |
-| One `e2-standard-8`, on demand | 0.268 | [A price list by a third party](https://gcloud-compute.com/e2-standard-8.html): Google's own page could not be read by a script |
-| 100 GB disk and the test's volumes, about 120 GB | 0.016 | Assumed: $0.10 a GB each month |
-| One public address | 0.005 | Assumed |
-| Registry, bucket and traffic | under 0.01 | Assumed: 5 GB of images, kept for hours |
+| What | One node, $ per hour | Two nodes, $ per hour | Source |
+| --- | --- | --- | --- |
+| Cluster fee | 0.10 | 0.10 | [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) |
+| The nodes, on demand | 0.268, one `e2-standard-8` | 0.268, two `e2-standard-4` at 0.134 | A price list by a third party, for [`e2-standard-8`](https://gcloud-compute.com/e2-standard-8.html) and [`e2-standard-4`](https://gcloud-compute.com/e2-standard-4.html): Google's own page could not be read by a script |
+| A 100 GB disk for each node, and the test's volumes, about 20 GB | 0.016 | 0.030 | Assumed: $0.10 a GB each month |
+| A public address for each node | 0.005 | 0.010 | Assumed |
+| Registry, bucket and traffic | under 0.01 | under 0.01 | Assumed: 5 GB of images, kept for hours |
 
 These are prices for `us-central1`. Other regions cost more. Spot nodes cost roughly half as much or less, and their price moves.
 
 ## Why it is built this way
 
-- **Room.** Tenir needs about 6 CPUs and 8 GiB free. [GKE keeps](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/plan-node-sizes) 90m of the 8 CPUs (6% of the first, 1% of the second, 0.5% of the next two, 0.25% of the last four) and about 2.2 GiB of the 32, and its own pods ask for some of the rest; logging and monitoring are off to leave more. On 2026-12-02, in `europe-west1-b` with GKE 1.37.2, `deploy.sh` measured 7.2 CPUs and 28 GiB free. It measures again on every deploy and warns below 6 CPUs or 8 GiB.
+- **Room.** Tenir needs about 6 CPUs and 8 GiB free. [GKE keeps](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/plan-node-sizes) 90m of the 8 CPUs (6% of the first, 1% of the second, 0.5% of the next two, 0.25% of the last four) and about 2.2 GiB of the 32, and its own pods ask for some of the rest; logging and monitoring are off to leave more. On 2026-12-02, in `europe-west1-b` with GKE 1.37.2, `deploy.sh` measured 7.2 CPUs and 28 GiB free. It measures again on every deploy, on each node and in total, and warns below 6 CPUs or 8 GiB in total, or when no node has room for Agent Substrate's database. For two nodes, see [Two nodes](#two-nodes).
 - **Kubernetes 1.37, Rapid channel.** Agent Substrate v1.0.0 supports 1.36 and 1.37, and Google's setup for it on GKE [asks for 1.37](https://github.com/ai-on-gke/substrate-gke/blob/main/docs/manual-gke-setup.md). On 2026-12-02 only Rapid offers it.
 - **Dataplane V2.** It enforces network policies, the only guard of AX's server.
 - **Registry access for `atelet`.** Agent Substrate's node agent signs in as its own workload, not as the node, so both may read the registry.
-- **Node paths.** The two image sign-in paths are the ones in Agent Substrate v1.0.0's own manifests for GKE (`manifests/ate-install/atelet.yaml`). `deploy.sh` looks for them on a node, and found both on 2026-12-02.
+- **Node paths.** The two image sign-in paths are the ones in Agent Substrate v1.0.0's own manifests for GKE (`manifests/ate-install/atelet.yaml`). `deploy.sh` looks for them on every node, and found both on 2026-12-02.
 
 ## Troubleshooting
 
