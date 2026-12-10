@@ -55,6 +55,8 @@ Two nodes test what one node hides: the platform's pods spread across nodes, and
 - One node has about 3 CPUs free, less than the platform's 4950m, so its pods must spread. Agent Substrate's database, the largest pod, asks 2010m and 1056 MiB, and fits on either node. Tenir's preflight adds the nodes together and does not check that; `deploy.sh` warns when no node has room for the database.
 - Two `e2-standard-4` cost what one `e2-standard-8` costs: see [Cost](#cost).
 
+On 2026-12-09, in `europe-west1-b` with GKE 1.37.3, `deploy.sh` measured 3392m CPU and 12.5 GiB free on one node, 3203m and 12.3 GiB on the other: 6595m and 24.8 GiB in all. Both ran kernel 6.18 with PSI on, and had both image sign-in paths. `tenir preflight` found 6607m free and passed `platform/room`.
+
 To see where the pods landed: `kubectl get pods -A -o wide`. The NODE column names each pod's node.
 
 ### Disk quota

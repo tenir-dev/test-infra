@@ -171,16 +171,19 @@ echo "${free}"
 
 # On every node: the node paths written above, and what Agent Substrate needs
 # of the kernel: 6.7 or newer, for overlayfs's lowerdir+, and the memory
-# pressure counters (PSI). One pod on each node, named after it.
+# pressure counters (PSI). One pod on each node, numbered: a node's name can
+# be longer than a pod's hostname may be.
 probe() { echo "tenir-test-probe-$1"; }
 k delete pod -l app.kubernetes.io/name=tenir-test-probe --ignore-not-found --wait=true >/dev/null
 node_names=$(k get nodes -o jsonpath='{.items[*].metadata.name}')
+i=0
 for node in ${node_names}; do
+  i=$((i + 1))
   k apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
 metadata:
-  name: $(probe "${node}")
+  name: $(probe "${i}")
   labels: {app.kubernetes.io/name: tenir-test-probe}
 spec:
   nodeName: ${node}
@@ -207,9 +210,11 @@ spec:
 YAML
 done
 echo "On each node, the kernel and the paths the test relies on:"
+i=0
 for node in ${node_names}; do
-  if k wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$(probe "${node}")" --timeout=2m >/dev/null; then
-    report=$(k logs "$(probe "${node}")")
+  i=$((i + 1))
+  if k wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$(probe "${i}")" --timeout=2m >/dev/null; then
+    report=$(k logs "$(probe "${i}")")
     echo "  ${node}:"
     while IFS= read -r line; do echo "    ${line}"; done <<<"${report}"
     [[ ${report} != *missing* ]] || echo "warning: ${node} lacks what the test relies on"
