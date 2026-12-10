@@ -34,7 +34,7 @@ variable "run" {
 }
 
 variable "release_channel" {
-  description = "GKE's release channel. Agent Substrate needs 1.37 on GKE, which on 2026-12-02 only RAPID offers."
+  description = "GKE's release channel. Agent Substrate needs 1.37 on GKE, which on 2026-12-09 only RAPID offers."
   type        = string
   default     = "RAPID"
 }
@@ -42,7 +42,7 @@ variable "release_channel" {
 variable "kubernetes_version" {
   description = "The GKE version. GKE retires versions: when it refuses this one, take a newer 1.37 of the channel."
   type        = string
-  default     = "1.37.2-gke.1325000"
+  default     = "1.37.3-gke.1094000"
 
   validation {
     condition     = startswith(var.kubernetes_version, "1.37")
