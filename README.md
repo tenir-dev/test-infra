@@ -155,6 +155,54 @@ gcloud resource-manager org-policies delete iam.disableServiceAccountKeyCreation
 
 **`gke-gcloud-auth-plugin is needed`.** Homebrew's `gcloud` keeps the plugin in its own folder; the scripts look there too. Otherwise install it with `gcloud components install gke-gcloud-auth-plugin`.
 
+## The EKS check
+
+A workflow you run by hand, [`eks-check`](.github/workflows/eks-check.yml), answers one question: does Agent Substrate v1.0.1 come up on Amazon EKS 1.37 and take one gVisor sandbox through start, suspend and resume? It makes one small cluster with `eksctl`, installs Agent Substrate with upstream's own installer, measures, and always removes everything. Its files are in [`aws/eks-check/`](aws/eks-check/).
+
+It answers four unknowns, each with yes, no or not measured and the line of evidence, in the run's summary:
+
+1. Do the node's kernel and settings suit the sandboxes? Linux 6.7 or newer, or 6.6.23 or newer, and `fs.inotify.max_user_instances` 65536 and `max_user_watches` 1048576.
+2. Are network policies enforced? A deny-all policy must block a request that went through before it.
+3. Does Agent Substrate's node agent, `atelet`, pull a private image from ECR as its own Kubernetes service account? The node's role may not pull from the check's repository, and a plain pod shows that the node itself is refused.
+4. Does a suspend write a snapshot to a real S3 bucket, and a resume read it back? A second sandbox, made from a tag of the first one's snapshot, has never run on any node, so its memory can only come from the bucket.
+
+The summary also gives the Kubernetes version, the `certificates.k8s.io` APIs the cluster serves, and what `tenir preflight` 0.9.0 says of the bare cluster. The output of each measuring command is in the run's artifact, `eks-check`, with the account's number taken out.
+
+Upstream's manifests are GKE's in three places, so the check changes them before it installs and keeps the change as `substrate-changes.diff`: `atelet` mounts the node's credential provider from `/etc/eks/image-credential-provider`, the object-store plugins use S3 in place of GCS, and the router's `PodMonitoring`, a kind only GKE defines, is left out.
+
+### Once, before the first run
+
+1. **In an AWS account that holds nothing else**, deploy [`aws/eks-check/role.yaml`](aws/eks-check/role.yaml) with CloudFormation, in the region where the check will run. It makes the role the workflow takes, the five roles the cluster hands to its own parts, the permissions boundary those five carry, and a budget alarm that writes an email and stops nothing. The workflow's role can make and change no role: it only hands those five over, so a run can leave no new role, user or key behind. Say `CreateGitHubProvider=false` if the account already has GitHub's sign-in provider. The named roles need `CAPABILITY_NAMED_IAM`:
+
+   ```bash
+   aws cloudformation deploy --stack-name tenir-eks-check --template-file aws/eks-check/role.yaml \
+     --capabilities CAPABILITY_NAMED_IAM --parameter-overrides BudgetEmail=<your email>
+   ```
+
+2. **Create the environment `eks-check`** in the repository's settings, before any branch holds the workflow: GitHub makes an environment that a workflow names first with no protection at all. Under "Deployment branches and tags", choose "Selected branches and tags" and add `main` alone. Add a required reviewer, and leave "Allow administrators to bypass configured protection rules" off. The role trusts that environment alone, by the repository's and its owner's numeric ids, so a repository of the same name made later does not match.
+3. **Set one secret and one variable**, from the stack's outputs: the secret `EKS_CHECK_ROLE_ARN` on the environment `eks-check`, and the repository variable `EKS_CHECK_REGION`. The role's ARN is a secret only to keep the account's number out of this public repository's logs. The workflow holds no key: it takes the role through GitHub's OIDC sign-in.
+
+### Run it
+
+Actions, `eks-check`, Run workflow, with mode `check`. A reviewer approves the run. By our estimate, which no run has measured yet, it takes about an hour, of which `eksctl` takes about 20 minutes to make the cluster and 10 to 15 to remove it. One run at a time: a second waits for the first, and a third takes the waiting one's place.
+
+### What it costs
+
+About **$0.60 an hour**, so about $0.60 a run. This is an estimate from AWS's list prices for `us-east-1` as we know them, not checked against the price list and not yet measured by a run; other regions cost the same or more.
+
+| What | $ per hour |
+| --- | --- |
+| The EKS cluster fee | 0.10 |
+| One on-demand `m7i.2xlarge` node, 8 vCPUs, amd64 | about 0.40 |
+| The node's 100 GB disk and Agent Substrate's 500 GiB database volume, both gp3 | about 0.07 |
+| Public addresses, the bucket, the repository and traffic | under 0.02 |
+
+There is no NAT gateway, since the node sits in a public subnet, and no load balancer.
+
+### After a dead run
+
+Teardown runs at the end of every run, even a failed one, then looks for what is left and fails if anything is. If a run was cancelled or timed out before its teardown finished, run the workflow again with mode `teardown-only`. It removes the cluster and its CloudFormation stacks, the Pod Identity associations, the disks the volumes left, the ECR repository and the bucket, emptied first. The roles stay, since the stack of `role.yaml` made them and they cost nothing: delete that stack when the account is no longer used for the check. A run with mode `check` refuses to start while the cluster, the bucket or the repository of an earlier run is still there.
+
 ## What is never pushed
 
 Everything under `out/` and `state/` is secret: `state/` holds the keys too. `.gitignore` covers both folders, and key files by name. `./check.sh` verifies that and the code without any credentials, here and in the `validate` workflow.

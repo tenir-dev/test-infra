@@ -1,0 +1,111 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# By hand only: does Agent Substrate v1.0.1 come up on Amazon EKS 1.37 and take
+# one sandbox through start, suspend and resume? It makes one small cluster,
+# measures, and always removes everything. See "The EKS check" in README.md.
+name: eks-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: check makes a cluster, measures and removes it; teardown-only removes what a dead run left.
+        type: choice
+        options: [check, teardown-only]
+        default: check
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: eks-check
+  cancel-in-progress: false
+
+jobs:
+  eks-check:
+    runs-on: ubuntu-latest
+    environment: eks-check
+    timeout-minutes: 115
+    env:
+      AWS_REGION: ${{ vars.EKS_CHECK_REGION }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The role's ARN is a secret of the environment, so that the account's
+      # number stays out of a public repository's logs.
+      - name: The region and the role are set
+        env:
+          ROLE_ARN: ${{ secrets.EKS_CHECK_ROLE_ARN }}
+        run: |
+          [[ -n ${AWS_REGION} && -n ${ROLE_ARN} ]] ||
+            { echo "set the variable EKS_CHECK_REGION and the environment's secret EKS_CHECK_ROLE_ARN: see README.md" >&2; exit 1; }
+
+      - name: Take the AWS role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.EKS_CHECK_ROLE_ARN }}
+          aws-region: ${{ vars.EKS_CHECK_REGION }}
+          role-session-name: eks-check-${{ github.run_id }}
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+
+      - name: Tools
+        run: aws/eks-check/tools.sh ${{ inputs.mode == 'check' && '--substrate' || '' }}
+
+      - name: Go, for upstream's installer
+        if: inputs.mode == 'check'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ runner.temp }}/eks-check/substrate/go.mod
+          cache: false
+
+      - name: Bucket, repository and cluster
+        id: up
+        if: inputs.mode == 'check'
+        timeout-minutes: 28
+        run: aws/eks-check/up.sh
+
+      - name: Facts, and unknown 1, the node
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
+        timeout-minutes: 4
+        run: aws/eks-check/facts.sh
+
+      - name: Unknown 2, network policies
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
+        timeout-minutes: 4
+        run: aws/eks-check/netpol.sh
+
+      - name: Agent Substrate, with upstream's installer
+        id: install
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
+        timeout-minutes: 15
+        run: aws/eks-check/substrate.sh
+
+      - name: Unknowns 3 and 4, one sandbox through start, suspend and resume
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 9
+        run: aws/eks-check/sandbox.sh
+
+      - name: Teardown, and what is left
+        if: always()
+        timeout-minutes: 25
+        run: aws/eks-check/teardown.sh
+
+      - name: Summary
+        id: summary
+        if: always()
+        run: aws/eks-check/summary.sh "${MODE}"
+
+      # The summary step takes the account's number out of the evidence. If
+      # it failed, nothing is uploaded.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && steps.summary.outcome == 'success' }}
+        with:
+          name: eks-check
+          path: out/eks-check/
+          if-no-files-found: warn
+          retention-days: 30

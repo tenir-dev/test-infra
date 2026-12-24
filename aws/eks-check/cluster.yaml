@@ -1,0 +1,80 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The EKS check's cluster, for eksctl. up.sh fills in the region, the account
+# and its partition at run time. The job makes no role: every role here is one
+# that role.yaml made, and the job only hands it over. Pods get their AWS
+# roles through EKS Pod Identity, since the check may make no IAM OIDC
+# provider.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: tenir-eks-check
+  region: ${REGION}
+  version: "1.37"
+  tags:
+    purpose: tenir-eks-check
+    ephemeral: "true"
+
+iam:
+  withOIDC: false
+  serviceRoleARN: arn:${PARTITION}:iam::${ACCOUNT}:role/tenir-eks-check-cluster
+  podIdentityAssociations:
+    # Agent Substrate's node agent. It runs the node's ECR credential
+    # provider inside its own pod, so it pulls the sandbox's private image as
+    # this role. Its object-store plugin moves snapshots with it too.
+    - namespace: ate-system
+      serviceAccountName: atelet
+      roleARN: arn:${PARTITION}:iam::${ACCOUNT}:role/tenir-eks-check-atelet
+    # Agent Substrate's API server. Its object-store plugin copies snapshots
+    # for tags and deletes the ones nothing refers to any more.
+    - namespace: ate-system
+      serviceAccountName: ate-api-server
+      roleARN: arn:${PARTITION}:iam::${ACCOUNT}:role/tenir-eks-check-ate-api-server
+
+# No NAT gateway: the node sits in a public subnet with its own address.
+vpc:
+  nat:
+    gateway: Disable
+
+addonsConfig:
+  disableDefaultAddons: true
+
+addons:
+  # The VPC CNI's network policy agent enforces network policies.
+  - name: vpc-cni
+    configurationValues: '{"enableNetworkPolicy": "true"}'
+  - name: kube-proxy
+  - name: coredns
+  - name: eks-pod-identity-agent
+  # Volumes, for Agent Substrate's database.
+  - name: aws-ebs-csi-driver
+    podIdentityAssociations:
+      - namespace: kube-system
+        serviceAccountName: ebs-csi-controller-sa
+        roleARN: arn:${PARTITION}:iam::${ACCOUNT}:role/tenir-eks-check-ebs-csi
+
+managedNodeGroups:
+  - name: check
+    instanceType: m7i.2xlarge
+    amiFamily: AmazonLinux2023
+    minSize: 1
+    maxSize: 1
+    desiredCapacity: 1
+    volumeSize: 100
+    volumeType: gp3
+    privateNetworking: false
+    labels:
+      purpose: tenir-eks-check
+    iam:
+      instanceRoleARN: arn:${PARTITION}:iam::${ACCOUNT}:role/tenir-eks-check-node
+    # More than the node image's defaults, for the sandboxes, as the GKE
+    # cluster sets them.
+    preBootstrapCommands:
+      - |
+        cat >/etc/sysctl.d/90-tenir-eks-check.conf <<'EOF'
+        fs.inotify.max_user_instances = 65536
+        fs.inotify.max_user_watches = 1048576
+        EOF
+        sysctl -p /etc/sysctl.d/90-tenir-eks-check.conf

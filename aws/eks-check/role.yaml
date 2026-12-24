@@ -1,0 +1,534 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The AWS side of the EKS check. Deploy it once, in an account that holds
+# nothing else, in the region where the check will run. It makes:
+#
+# - the role that one GitHub environment of one repository can take;
+# - the five roles the cluster hands to its own parts, so that the job
+#   itself can make or change no role at all;
+# - the most that any of those five may do, as a permissions boundary;
+# - a budget alarm, which writes an email and stops nothing.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  A role that the eks-check environment of one GitHub repository can take to
+  make and remove a small Amazon EKS cluster, the roles that cluster uses, and
+  a budget alarm.
+
+Parameters:
+  GitHubOrg:
+    Type: String
+    Default: tenir-dev
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]*$"
+  GitHubOwnerId:
+    Type: String
+    Default: "358026472"
+    AllowedPattern: "^[0-9]+$"
+    Description: >-
+      The owner's numeric id. GitHub signs a job of a repository created after
+      July 2026 with a subject that carries it, so that a renamed or recreated
+      owner does not match.
+  GitHubRepo:
+    Type: String
+    Default: test-infra
+    AllowedPattern: "^[A-Za-z0-9._-]+$"
+  GitHubRepoId:
+    Type: String
+    Default: "1480612880"
+    AllowedPattern: "^[0-9]+$"
+    Description: The repository's numeric id, for the same reason.
+  GitHubEnvironment:
+    Type: String
+    Default: eks-check
+    AllowedPattern: "^[A-Za-z0-9._-]+$"
+    Description: >-
+      The GitHub environment whose jobs may take the role. Create it before
+      any workflow names it, restricted to the main branch and with a required
+      reviewer: GitHub makes an environment that does not exist yet with no
+      protection at all.
+  CreateGitHubProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      An account holds one sign-in provider for GitHub Actions. Say false when
+      this account already has it.
+  BudgetEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+$"
+    Description: Where the budget alarm writes to.
+  BudgetLimitUsd:
+    Type: Number
+    Default: 20
+    MinValue: 1
+
+Conditions:
+  MakeProvider: !Equals [!Ref CreateGitHubProvider, "true"]
+
+Resources:
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # The most that any role the cluster uses may do. It allows nothing in IAM,
+  # so none of them can make or change a role, a user or a key.
+  Boundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: tenir-eks-check-boundary
+      Description: The most that a role used by the EKS check's cluster may do.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ClusterAndNodesInOneRegion
+            Effect: Allow
+            Action:
+              - ec2:*
+              - eks:*
+              - eks-auth:AssumeRoleForPodIdentity
+              - elasticloadbalancing:*
+              - autoscaling:*
+              - ecr:*
+              - logs:*
+              - cloudwatch:PutMetricData
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          - Sid: TheCheckBucket
+            Effect: Allow
+            Action: s3:*
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}
+              - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}/*
+          - Sid: WhoAmI
+            Effect: Allow
+            Action: sts:GetCallerIdentity
+            Resource: "*"
+          - Sid: NoPurchaseThatCannotBeUndone
+            Effect: Deny
+            Action:
+              - ec2:Purchase*
+              - ec2:AllocateHosts
+              - ec2:CreateCapacityReservation*
+              - ec2:ModifyReservedInstances
+              - ec2:AcceptReservedInstancesExchangeQuote
+              - ec2:RunScheduledInstances
+            Resource: "*"
+          - Sid: NothingSharedOut
+            Effect: Deny
+            Action:
+              - s3:PutBucketPolicy
+              - s3:PutBucketAcl
+              - s3:PutObjectAcl
+              - ecr:SetRepositoryPolicy
+            Resource: "*"
+
+  CheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: tenir-eks-check
+      Description: Taken by the eks-check environment of one GitHub repository.
+      MaxSessionDuration: 7200
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - MakeProvider
+                - !Ref GitHubProvider
+                - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubOrg}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:environment:${GitHubEnvironment}
+      ManagedPolicyArns:
+        - !Ref ServicesPolicy
+        - !Ref IamPolicy
+
+  # What the job does outside IAM, in the stack's region only.
+  ServicesPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: tenir-eks-check-services
+      Description: What the EKS check does outside IAM, in one region.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NetworkAndNodes
+            Effect: Allow
+            Action:
+              - ec2:*
+              - autoscaling:*
+              - elasticloadbalancing:*
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          # One cluster, by name, and what belongs to it: its node groups,
+          # add-ons, Pod Identity associations and access entries.
+          - Sid: ItsOwnCluster
+            Effect: Allow
+            Action: eks:*
+            Resource:
+              - !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:*/tenir-eks-check
+              - !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:*/tenir-eks-check/*
+          - Sid: ReadEks
+            Effect: Allow
+            Action:
+              - eks:Describe*
+              - eks:List*
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          - Sid: WhoAskedTheRegistryForAToken
+            Effect: Allow
+            Action: cloudtrail:LookupEvents
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          - Sid: ItsOwnStacks
+            Effect: Allow
+            Action: cloudformation:*
+            Resource:
+              - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/eksctl-tenir-eks-check-*/*
+          - Sid: ReadStacks
+            Effect: Allow
+            Action:
+              - cloudformation:ListStacks
+              - cloudformation:DescribeStacks
+              - cloudformation:GetTemplateSummary
+              - cloudformation:ValidateTemplate
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          - Sid: NodeImageNames
+            Effect: Allow
+            Action:
+              - ssm:GetParameter
+              - ssm:GetParameters
+            Resource:
+              - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/eks/*
+          - Sid: RegistrySignIn
+            Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          - Sid: ItsOwnRepositories
+            Effect: Allow
+            Action: ecr:*
+            Resource:
+              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tenir-eks-check
+              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tenir-eks-check/*
+          - Sid: ItsOwnBucket
+            Effect: Allow
+            Action: s3:*
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}
+              - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}/*
+          - Sid: WhoAmI
+            Effect: Allow
+            Action: sts:GetCallerIdentity
+            Resource: "*"
+          - Sid: NoPurchaseThatCannotBeUndone
+            Effect: Deny
+            Action:
+              - ec2:Purchase*
+              - ec2:AllocateHosts
+              - ec2:CreateCapacityReservation*
+              - ec2:ModifyReservedInstances
+              - ec2:AcceptReservedInstancesExchangeQuote
+              - ec2:RunScheduledInstances
+            Resource: "*"
+          - Sid: NothingSharedOut
+            Effect: Deny
+            Action:
+              - s3:PutBucketPolicy
+              - s3:PutBucketAcl
+              - s3:PutObjectAcl
+              - ecr:SetRepositoryPolicy
+            Resource: "*"
+
+  # What the job does in IAM: it reads, it hands the five roles below to the
+  # cluster, and it lets AWS's own services make the roles they own. It makes
+  # and changes no role, so a run can leave no role, user or key behind.
+  IamPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: tenir-eks-check-iam
+      Description: The EKS check hands five roles to its cluster and makes none.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Read
+            Effect: Allow
+            Action:
+              - iam:GetRole
+              - iam:GetRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:ListRoleTags
+              - iam:ListInstanceProfilesForRole
+              - iam:GetInstanceProfile
+              - iam:GetPolicy
+              - iam:GetPolicyVersion
+            Resource: "*"
+          - Sid: HandTheClusterItsRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !GetAtt ClusterRole.Arn
+              - !GetAtt NodeRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: eks.amazonaws.com
+          - Sid: HandPodsTheirRoles
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !GetAtt AteletRole.Arn
+              - !GetAtt ApiServerRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: pods.eks.amazonaws.com
+          # An add-on's role is handed to EKS, which links it to the add-on's
+          # service account.
+          - Sid: HandTheVolumeDriverItsRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !GetAtt VolumesRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService:
+                  - eks.amazonaws.com
+                  - pods.eks.amazonaws.com
+          - Sid: RolesThatAwsServicesOwn
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*
+            Condition:
+              StringEquals:
+                iam:AWSServiceName:
+                  - eks.amazonaws.com
+                  - eks-nodegroup.amazonaws.com
+                  - autoscaling.amazonaws.com
+
+  # The cluster's own role.
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: tenir-eks-check-cluster
+      PermissionsBoundary: !Ref Boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy
+
+  # The node's role. It may pull every image but the check's own private
+  # ones: a pull of those that works came through atelet's role, not the
+  # node's, which is one of the things the check measures.
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: tenir-eks-check-node
+      PermissionsBoundary: !Ref Boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly
+      Policies:
+        - PolicyName: not-the-checks-private-images
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Deny
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tenir-eks-check
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tenir-eks-check/*
+
+  # Agent Substrate's node agent, the service account atelet in ate-system:
+  # it pulls the sandbox's private image and moves snapshots.
+  AteletRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: tenir-eks-check-atelet
+      PermissionsBoundary: !Ref Boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      Policies:
+        - PolicyName: pull-and-snapshots
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tenir-eks-check/*
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}/*
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                  - s3:ListBucketMultipartUploads
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}
+
+  # Agent Substrate's API server, the service account ate-api-server in
+  # ate-system: it copies snapshots and removes the ones nothing refers to.
+  ApiServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: tenir-eks-check-ate-api-server
+      PermissionsBoundary: !Ref Boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      Policies:
+        - PolicyName: snapshots
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}/*
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                  - s3:ListBucketMultipartUploads
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::tenir-eks-check-${AWS::AccountId}-${AWS::Region}
+
+  # The volume driver, the service account ebs-csi-controller-sa in
+  # kube-system: disks for Agent Substrate's database.
+  VolumesRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: tenir-eks-check-ebs-csi
+      PermissionsBoundary: !Ref Boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: tenir-eks-check
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 25
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+
+Outputs:
+  RoleArn:
+    Description: Set this as the secret EKS_CHECK_ROLE_ARN of the GitHub environment.
+    Value: !GetAtt CheckRole.Arn
+  Region:
+    Description: Set this as the repository variable EKS_CHECK_REGION.
+    Value: !Ref AWS::Region
+  ClusterRoleArn:
+    Value: !GetAtt ClusterRole.Arn
+  NodeRoleArn:
+    Value: !GetAtt NodeRole.Arn
+  AteletRoleArn:
+    Value: !GetAtt AteletRole.Arn
+  ApiServerRoleArn:
+    Value: !GetAtt ApiServerRole.Arn
+  VolumesRoleArn:
+    Value: !GetAtt VolumesRole.Arn
